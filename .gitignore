@@ -1,0 +1,29 @@
+venv/
+__pycache__/
+*.pyc
+*.log
+*.DS_Store
+.vscode/
+
+# 测试
+tests/
+test_dir/
+
+# 配置文件
+config.json
+LLM.md
+
+# vs code
+*.code-workspace
+tempCodeRunnerFile.py
+
+PROJECT_STRUCTURE.md
+
+# 打包文件(current)
+/*.spec
+/*.exe
+/build
+/dist
+
+# rust
+/target
