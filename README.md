@@ -105,6 +105,7 @@ tool_pdf_outline_editor/
 ## 知识条目 & 技术细节
 
 - **概念**: pdf 的目录, 即文件中的 outline ，（书签也可以加在这，不过 很多阅读器，选择保存到 额外配置文件）
+- **细节**: 保存pdf 不支持直接覆盖同文件，需要保存为另外的文件
 - **浏览器**:firefox 浏览器的 `默认显示大纲`设置， 需要 `pdfjs.sidebarViewOnLoad=2` （在`about:config`）
     不然需要 保证pdf文件 没有 Attachments 附件（PDF.js 会优先显示附件）
 - **参数**: `DEFAULT_COLLAPSE = 2`，是默认的 pdf 折叠层的 beyond 层级，可在 脚本中设置
