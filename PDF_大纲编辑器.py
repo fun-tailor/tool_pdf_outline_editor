@@ -27,6 +27,8 @@ except Exception:
 # ---------------- 设置 ----------------
 DEFAULT_COLLAPSE = 2  # 默认折叠 的 beyond 层级 (2:第一层，第二层，默认展开)，0 / None 为全展开
 SET_PAEG_MODE = "UseOutlines" # 打开时显示大纲面板, 其他可选：UseNone, UseThumbs, FullScreen, UseAttachments, UseOC
+PREVIEW_NUM = 3 # 预览前三条
+
 
 # ---------------- 常量 ----------------
 ICON_ADD = "img/add.png"
@@ -48,13 +50,15 @@ LLM_PROMPT = """帮我提取下目录信息，output in the following format
 ```"""
 
 TERMINOLOGY = """【术语解释】
-目录页码：从OCR或原始目录中直接读取的页码，可能与PDF实际页数不符。
+
+目录页码：从 OCR 或原始目录中直接读取的页码，可能与 PDF文件 实际页数不符。
 实际页码：PDF文件中真实的页面编号（从1开始），用于最终写入大纲。
 偏移(Offset) = 实际页码 - 目录页码，通常为固定值。
-额外条目：不在原目录体系中的自定义条目，可自由指定实际页码。"""
+额外条目：不在原目录体系中的自定义条目，可自由指定 实际页码。"""
 
 
 class OutlineEntry:
+    __slots__ = ['level','title','page','actual_page','is_extra','calc_offset']
     def __init__(self, level, title, page, is_extra=False):
         self.level = level
         self.title = title
@@ -264,9 +268,134 @@ class PDFOutlineEditor:
         self.text_editor.bind("<Button-1>", self.on_click_select_line)
         self.text_editor.bind("<Double-1>", self.on_double_click_edit)
 
-        # 右侧原有保存按钮保留（也可用）
+        # 增加 excel (标题\t页码)
+        self.text_editor_menu = tk.Menu(self.text_editor, tearoff=0)
+        self.text_editor_menu.add_command(label="复制为 Excel 格式", command=self.copy_as_excel)
+        self.text_editor.bind("<Button-3>", self.show_text_menu)
+
+        # 绑定快捷键和右键粘贴（覆盖默认）
+        self.text_editor.bind('<Control-v>', self.smart_paste)
+        self.text_editor.bind('<Control-V>', self.smart_paste)
+        # 注意：也需要处理 <<Paste>> 虚拟事件，以兼容右键菜单或 Shift+Ins 粘贴
+        self.text_editor.bind('<<Paste>>', self.smart_paste)
+
+        # 保存
         tk.Button(frame, text="保存到PDF", command=self.save_pdf).pack(pady=5)
         frame.pack(fill=tk.BOTH, expand=1)
+
+    def is_excel_format(self, text):
+        """检查文本是否为 Excel 粘贴格式（每行包含一个制表符，右侧为纯数字或带括号的数字）"""
+        lines = text.strip().splitlines()
+        if not lines:
+            return False
+        for line in lines:
+            if '\t' not in line:
+                return False
+            parts = line.split('\t')
+            if len(parts) < 2:
+                return False
+            right = parts[-1].strip()
+            # 允许页码带括号，如 "12" 或 "(12)"
+            if right.startswith('(') and right.endswith(')'):
+                right = right[1:-1].strip()
+            if not right.isdigit():
+                return False
+        return True
+
+    def convert_excel_to_editor_format(self, excel_text):
+        """将 Excel 格式文本转换为当前编辑器模式的字符串，保留左侧空格作为层级"""
+        lines = excel_text.strip().splitlines()
+        result = []
+        for line in lines:
+            parts = line.split('\t')
+            left = parts[0]
+            right = parts[-1].strip()
+            # 提取页码（去除括号）
+            if right.startswith('(') and right.endswith(')'):
+                page = right[1:-1].strip()
+            else:
+                page = right
+            # 计算左侧缩进（前导空格）
+            spaces = len(left) - len(left.lstrip(' '))
+            title = left.lstrip(' ')
+            if self.edit_mode == "indent":
+                # 缩进版：空格保留 + 标题 (页码)
+                result.append(f"{' ' * spaces}{title} ({page})")
+            else:
+                # Markdown版：根据空格数转换为 # 数量（每2空格一级）
+                level = spaces // 2 + 1
+                result.append(f"{'#' * level} {title} {page}")
+        return '\n'.join(result)
+
+    def smart_paste(self, event=None):
+        """智能粘贴：若为 Excel 格式则自动转换并替换选区，否则默认粘贴"""
+        try:
+            clip_text = self.root.clipboard_get()
+        except tk.TclError:
+            clip_text = ""
+        
+        if clip_text and self.is_excel_format(clip_text): # 整段是
+            # 转换为当前编辑器格式
+            converted = self.convert_excel_to_editor_format(clip_text)
+            # 如果有选中内容，先删除
+            if self.text_editor.tag_ranges("sel"):
+                self.text_editor.delete(tk.SEL_FIRST, tk.SEL_LAST)
+            self.text_editor.insert(tk.INSERT, converted)
+            return "break"  # 阻止默认粘贴
+        
+        # 防错：缩进模式下检测 Markdown 格式（非空行以 # 开头）
+        if self.edit_mode == "indent":
+            lines = [l for l in clip_text.splitlines() if l.strip()]  # 非空行
+            if lines and all(l.strip().startswith('#') for l in lines):
+                ask = messagebox.askokcancel("粘贴格式确认", 
+                    "检测到粘贴内容为 Markdown 格式，是否转换为缩进版？")
+                if ask:
+                    entries = self.parse_markdown_text(clip_text)
+                    if entries:
+                        # 转换为缩进版文本再插入
+                        indent_text = self.entries_to_text(entries, mode="indent")
+                        if self.text_editor.tag_ranges("sel"):
+                            self.text_editor.delete(tk.SEL_FIRST, tk.SEL_LAST)
+                        self.text_editor.insert(tk.INSERT, indent_text)
+                        return "break"
+                    else:
+                        messagebox.showwarning("转换失败", "无法解析 Markdown 内容")
+                        return "break"    
+
+        # 默认行为
+        return None
+
+    def copy_as_excel(self):
+        """复制当前选中行（无选择则全部）为 Excel 格式（缩进空格 + 标题\t页码）"""
+        self.parse_display()  # 确保条目最新
+        try:
+            sel_start = self.text_editor.index(tk.SEL_FIRST)
+            sel_end = self.text_editor.index(tk.SEL_LAST)
+            start_line = int(sel_start.split('.')[0])
+            end_line = int(sel_end.split('.')[0])
+            selected = True
+        except tk.TclError:
+            # 无选中
+            start_line = 1
+            end_line = int(self.text_editor.index('end-1c').split('.')[0])
+            selected = False
+
+        sel_entries = self.entries[start_line - 1 : end_line]  # 切片对应条目
+        lines = []
+        for entry in sel_entries:
+            indent = '  ' * (entry.level - 1)
+            lines.append(f"{indent}{entry.title}\t{entry.page}")
+        excel_text = '\n'.join(lines)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(excel_text)
+        if not selected:
+            messagebox.showinfo("已复制", "已全部复制为 Excel 格式")
+
+    def show_text_menu(self, event):
+        try:
+            self.text_editor_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.text_editor_menu.grab_release()
 
     def create_tool_button(self, parent, icon_key, text, command):
         if self.use_icons:
@@ -388,10 +517,18 @@ class PDFOutlineEditor:
         for i, lvl in enumerate(levels):
             if lvl - prev > 1:
                 problems.append(f"第{i+1}行：从{prev}级跳至{lvl}级")
+                h_prev,h_lvl = ("#" * prev),("#" * lvl)
+                problems.append(f"\n{h_prev}{self.entries[i-1].title}\n{h_lvl}{self.entries[i].title}")
             prev = lvl
         if problems:
-            messagebox.showwarning("层级跳跃警告",
-                "发现以下层级跳跃，可能导致PDF大纲显示异常：\n" + "\n".join(problems))
+            # 使用 askokcancel 显示“确定”和“取消”按钮
+            result = messagebox.askokcancel(
+                "层级跳跃警告",
+                "发现以下层级跳跃，\n" +
+                "\n".join(problems) +
+                "\n\n是否继续？"
+            )
+            return result  # 确定 or 取消
         return True
 
     def refresh_display(self):
@@ -424,6 +561,19 @@ class PDFOutlineEditor:
             prefix = "#" * e.level
             lines.append(f"{prefix} {e.title} {e.page}")
         return "\n".join(lines)
+    
+    def entries_to_text(self, entries, mode):
+        """将条目列表转换为指定模式的文本"""
+        lines = []
+        for e in entries:
+            if mode == "indent":
+                indent = "  " * (e.level - 1)
+                lines.append(f"{indent}{e.title} ({e.page})")
+            else:
+                prefix = "#" * e.level
+                lines.append(f"{prefix} {e.title} {e.page}")
+        return "\n".join(lines)
+
 
     def parse_indent_text(self, text):
         entries = []
@@ -447,16 +597,47 @@ class PDFOutlineEditor:
 
     def parse_markdown_text(self, text):
         entries = []
-        for line in text.splitlines():
-            line = line.strip()
+        lines = text.splitlines()
+
+        # 记录所有潜在标题行（以 # 开头）及其行号，同时记录匹配成功的行号
+        potential_lines = []      # (行号, 去除首尾空格的原始行)
+        matched_indices = set()   # 成功匹配的行号
+
+        for idx, raw_line in enumerate(lines, start=1):
+            line = raw_line.strip()
             if not line or not line.startswith('#'):
                 continue
+
+            potential_lines.append((idx, line))
             m = re.match(r'^(#+)\s+(.+)\s+(\d+)$', line)
             if m:
                 level = len(m.group(1))
                 title = m.group(2).strip()
                 page = int(m.group(3))
                 entries.append(OutlineEntry(level, title, page))
+                matched_indices.add(idx)
+
+        # 核对漏解析
+        if len(potential_lines) != len(entries):
+            missing = [idx for idx, _ in potential_lines if idx not in matched_indices]
+            missing_count = len(missing)
+
+            # 构造警告信息
+            msg = f"警告：漏解析了 {missing_count} 行（共 {len(potential_lines)} 个 # 标题行）\n\n"
+            for idx in missing:
+                line_content = next(line for i, line in potential_lines if i == idx)
+                # 尝试提取标题（去掉 # 和页码）
+                title_part = None
+                m2 = re.match(r'^(#+)\s+(.+)$', line_content)
+                if m2:
+                    title_part = m2.group(2).strip()
+                if title_part:
+                    msg += f"行 {idx}: {line_content}  (标题: {title_part})\n"
+                else:
+                    msg += f"行 {idx}: {line_content}\n"
+
+            messagebox.showwarning("解析警告", msg)
+
         return entries
 
     def apply_bold_tags(self):
@@ -482,10 +663,37 @@ class PDFOutlineEditor:
         self.refresh_display()
 
     def add_entry(self):
-        self.text_editor.insert(tk.END, "\n新条目 (1)")
+        # 获取当前光标所在行
+        cursor_idx = self.text_editor.index(tk.INSERT)
+        line_num = int(cursor_idx.split('.')[0])
+        line_text = self.text_editor.get(f"{line_num}.0", f"{line_num}.end")
+        
+        # 解析该行，获取层级和页码
+        if self.edit_mode == "indent":
+            title, page = self.parse_indent_line(line_text)
+            level = (len(line_text) - len(line_text.lstrip(' '))) // 2 + 1
+        else:
+            title, page, level = self.parse_markdown_line(line_text)
+        
+        if page is None:
+            # 解析失败，使用默认值
+            page = 1
+            level = 1 if self.edit_mode == "indent" else 1
+        
+        # 构造新条目文本
+        if self.edit_mode == "indent":
+            indent = "  " * (level - 1)
+            new_line = f"{indent}新条目 ({page})"
+        else:
+            prefix = "#" * level
+            new_line = f"{prefix} 新条目 {page}"
+        
+        # 在当前行下方插入
+        self.text_editor.insert(f"{line_num}.end", f"\n{new_line}")
         self.parse_display()
 
     def delete_entry(self):
+        # 删除须全选，避免误删
         try:
             sel = self.text_editor.tag_ranges("sel")
             if sel:
@@ -512,10 +720,23 @@ class PDFOutlineEditor:
 
         for line_num in range(start_line, end_line + 1):
             line_text = self.text_editor.get(f"{line_num}.0", f"{line_num}.end")
-            current_indent = len(line_text) - len(line_text.lstrip(' '))
-            new_indent = max(0, current_indent + delta)
-            new_text = ' ' * new_indent + line_text.lstrip(' ')
+            if self.edit_mode == "indent":
+                current_indent = len(line_text) - len(line_text.lstrip(' '))
+                new_indent = max(0, current_indent + delta)
+                new_text = ' ' * new_indent + line_text.lstrip(' ')
+            else:  # markdown 模式
+                # 行首 # 个数
+                m = re.match(r'^(#+)', line_text.lstrip())
+                current_level = len(m.group(1)) if m else 1
+                new_level = max(1, current_level + delta // 2)  # delta 仍为 ±2，每2空格对应1级
+                # 去除原开头空格和 # 
+                content = line_text.lstrip()
+                if content.startswith('#'):
+                    content = re.sub(r'^#+\s?', '', content)  # 去掉原有 # 和可能的空格
+                new_prefix = '#' * new_level + ' '
+                new_text = new_prefix + content
             self.text_editor.replace(f"{line_num}.0", f"{line_num}.end", new_text)
+        
         self.text_editor.tag_remove("sel", "1.0", tk.END)
         self.text_editor.tag_add("sel", f"{start_line}.0", f"{end_line}.end")
         self.parse_display()
@@ -698,7 +919,7 @@ class PDFOutlineEditor:
             for e in self.entries:
                 if e.level == level and len(target_entries) < 3:
                     target_entries.append(e)
-            if len(target_entries) >= 3:
+            if len(target_entries) >= PREVIEW_NUM:
                 break
         if not target_entries:
             messagebox.showwarning("提示", "没有有效条目")
@@ -754,8 +975,30 @@ class PDFOutlineEditor:
     def show_terminology(self):
         term_win = tk.Toplevel(self.root)
         term_win.title("软件术语解释")
-        text = tk.Text(term_win, wrap=tk.WORD, width=60, height=10)
+        text = tk.Text(term_win, wrap=tk.WORD, width=80, height=10)
         text.insert(1.0, TERMINOLOGY)
+        # 配置加粗标签
+        text.tag_configure("bold", font=("TkDefaultFont", 10, "bold"))
+        
+        # 按行处理，为词条名加粗
+        lines = TERMINOLOGY.splitlines()
+        row = 1
+        for line in lines:
+            if not line.strip():
+                row += 1
+                continue
+            if line.startswith("【"):
+                # text.tag_add("bold", f"{row}.0", f"{row}.end")
+                pass
+            else:
+                # 查找分隔符位置，支持中文冒号、英文冒号、等号
+                for sep in ('：', ':', '='):
+                    idx = line.find(sep)
+                    if idx != -1:
+                        text.tag_add("bold", f"{row}.0", f"{row}.{idx}")
+                        break
+            row += 1
+        
         text.config(state=tk.DISABLED)
         text.pack(padx=10, pady=10)
 

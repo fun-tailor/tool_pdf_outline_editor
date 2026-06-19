@@ -8,6 +8,7 @@ __pycache__/
 # 测试
 tests/
 test_dir/
+test.pdf
 
 # 配置文件
 config.json
@@ -27,3 +28,6 @@ PROJECT_STRUCTURE.md
 
 # rust
 /target
+
+#文档草稿
+doc/
