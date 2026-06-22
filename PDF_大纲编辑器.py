@@ -4,7 +4,7 @@ PDF Outline Editor
 """
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
 from PIL import Image, ImageTk
 import fitz
 import re
@@ -28,7 +28,7 @@ except Exception:
 DEFAULT_COLLAPSE = 2  # 默认折叠 的 beyond 层级 (2:第一层，第二层，默认展开)，0 / None 为全展开
 SET_PAEG_MODE = "UseOutlines" # 打开时显示大纲面板, 其他可选：UseNone, UseThumbs, FullScreen, UseAttachments, UseOC
 PREVIEW_NUM = 3 # 预览前三条
-
+TOOLTIP_SHOW_DELAY = 1200 #工具提示时延(ms)
 
 # ---------------- 常量 ----------------
 ICON_ADD = "img/add.png"
@@ -67,6 +67,64 @@ class OutlineEntry:
         self.is_extra = is_extra
         self.calc_offset = None
 
+class Tooltip:
+    def __init__(self, widget, text, show_delay=500, hide_delay=100):
+        self.widget = widget
+        self.text = text
+        self.show_delay = max(TOOLTIP_SHOW_DELAY ,show_delay)      # 显示前的悬停时间（毫秒）
+        self.hide_delay = hide_delay      # 隐藏前的离开时间（毫秒）
+        self.tip_window = None
+        self.show_id = None               # 显示定时器 ID
+        self.hide_id = None               # 隐藏定时器 ID
+        widget.bind('<Enter>', self.schedule_show)
+        widget.bind('<Leave>', self.schedule_hide)
+
+    def schedule_show(self, event=None):
+        # 取消已有的隐藏定时器
+        if self.hide_id:
+            self.widget.after_cancel(self.hide_id)
+            self.hide_id = None
+        # 如果已经显示或没有文字，跳过
+        if self.tip_window or not self.text:
+            return
+        # 安排显示定时器
+        self.show_id = self.widget.after(self.show_delay, self.show)
+
+    def show(self):
+        # 实际显示提示窗口
+        self.show_id = None
+        if self.tip_window or not self.text:
+            return
+        try:
+            x, y, _, _ = self.widget.bbox("insert")
+        except Exception:
+            x, y = 0, 0
+        x += self.widget.winfo_rootx() + 25
+        y += self.widget.winfo_rooty() + 25
+        self.tip_window = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        label = tk.Label(tw, text=self.text, justify=tk.LEFT,
+                         background="#ffffe0", relief=tk.SOLID, borderwidth=1)
+        label.pack()
+
+    def schedule_hide(self, event=None):
+        # 取消待定的显示定时器
+        if self.show_id:
+            self.widget.after_cancel(self.show_id)
+            self.show_id = None
+        # 安排隐藏定时器（短暂延迟，避免闪烁）
+        if self.tip_window:
+            self.hide_id = self.widget.after(self.hide_delay, self.hide)
+        else:
+            # 没有提示窗口，直接取消
+            pass
+
+    def hide(self):
+        self.hide_id = None
+        if self.tip_window:
+            self.tip_window.destroy()
+            self.tip_window = None
 
 class OffsetManager:
     def __init__(self):
@@ -129,6 +187,56 @@ class PDFOutlineEditor:
         self.setup_dnd()
         self.bind_shortcuts()
 
+        #占位符
+        self.placeholder_text = self.get_placeholder_text()
+        self.show_placeholder()   # 初始显示占位符
+        self.text_editor.bind("<FocusIn>", self.on_focus_in)
+        self.text_editor.bind("<FocusOut>", self.on_focus_out)
+        self.is_placeholder = True
+
+    def get_placeholder_text(self):
+        if self.edit_mode == "indent":
+            return "示例（缩进版）：\n\n  一级标题 (1)\n    二级标题 (2)\n      三级标题 (3)"
+        else:
+            return "示例（Markdown版）：\n\n# 一级标题 1\n## 二级标题 2\n### 三级标题 3"
+
+    def show_placeholder(self, force=False):
+        """当编辑器为空时显示占位符，不检查焦点状态"""
+        content = self.text_editor.get("1.0", tk.END).rstrip('\n')
+        if force or not content or content == self.placeholder_text:
+            self.text_editor.delete("1.0", tk.END)
+            self.placeholder_text = self.get_placeholder_text()  # 保证最新
+            self.text_editor.insert("1.0", self.placeholder_text)
+            self.text_editor.tag_configure("placeholder", foreground="gray")
+            self.text_editor.tag_add("placeholder", "1.0", "end")
+            self.text_editor.config(foreground="gray")
+            self.is_placeholder = True
+        # 若编辑器仍有焦点，立即移走
+        if self.text_editor.focus_get() == self.text_editor:
+            self.mode_btn.focus_set()   # 焦点移到切换按钮，光标消失
+
+    def update_placeholder_state(self):
+        content = self.text_editor.get("1.0", tk.END).rstrip('\n')
+        if not content or content == self.placeholder_text:
+            self.entries = [] 
+            self.show_placeholder()
+        else:
+            self.is_placeholder = False
+            self.text_editor.tag_remove("placeholder", "1.0", tk.END)
+            self.text_editor.config(foreground="black")
+
+    def on_focus_in(self, event):
+        # 如果当前内容是占位符，则清空并恢复黑色
+        if self.text_editor.get("1.0", tk.END).strip() == self.placeholder_text.strip():
+            self.text_editor.delete("1.0", tk.END)
+            self.text_editor.config(foreground="black")
+            self.text_editor.tag_remove("placeholder", "1.0", tk.END)
+            self.is_placeholder = False
+
+    def on_focus_out(self, event):
+        # 如果编辑器为空，重新显示占位符
+        self.update_placeholder_state()
+
     def create_widgets(self):
         main_pane = tk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         main_pane.pack(fill=tk.BOTH, expand=1)
@@ -156,6 +264,9 @@ class PDFOutlineEditor:
         file_menu = tk.Menu(menubar, tearoff=0)
         file_menu.add_command(label="选择PDF", command=self.load_pdf)
         file_menu.add_command(label="保存到PDF", command=self.save_pdf, accelerator="Ctrl+S")
+        file_menu.add_separator()
+        file_menu.add_command(label="导入文本大纲...", command=self.import_txt)
+        file_menu.add_command(label="导出文本大纲...", command=self.export_txt)
         file_menu.add_separator()
         file_menu.add_command(label="退出", command=self.root.quit)
         menubar.add_cascade(label="文件", menu=file_menu)
@@ -229,7 +340,9 @@ class PDFOutlineEditor:
         frame.pack(pady=10, padx=5, fill=tk.X)
 
         # 预览按钮
-        tk.Button(parent, text="预览前三条目截图", command=self.preview_pages).pack(pady=5)
+        preview_btn = tk.Button(parent, text="预览前三条目截图", command=self.preview_pages)
+        preview_btn.pack(pady=5)
+        Tooltip(preview_btn, "预览前三个条目的 PDF 页面截图")
 
     def toggle_extra_panel(self):
         if self.extra_visible:
@@ -243,12 +356,13 @@ class PDFOutlineEditor:
     def build_editor_panel(self, parent):
         frame = tk.Frame(parent)
         toolbar = tk.Frame(frame)
-        self.create_tool_button(toolbar, 'add', "添加条目", self.add_entry)
-        self.create_tool_button(toolbar, 'del', "删除条目", self.delete_entry)
-        self.create_tool_button(toolbar, 'indent', "增加缩进", self.indent_entry)
-        self.create_tool_button(toolbar, 'unindent', "减少缩进", self.unindent_entry)
+        self.create_tool_button(toolbar, 'add', "添加条目", self.add_entry, "添加新条目")
+        self.create_tool_button(toolbar, 'del', "删除条目", self.delete_entry, "删除选中条目")
+        self.create_tool_button(toolbar, 'indent', "增加缩进", self.indent_entry, "增加缩进层级")
+        self.create_tool_button(toolbar, 'unindent', "减少缩进", self.unindent_entry, "减少缩进层级")
         self.mode_btn = tk.Button(toolbar, text="Markdown版", command=self.toggle_mode)
         self.mode_btn.pack(side=tk.RIGHT, padx=5)
+        Tooltip(self.mode_btn, "切换缩进/Markdown编辑模式")
         toolbar.pack(fill=tk.X, pady=2)
 
         # 带滚动条的文本编辑器
@@ -282,6 +396,92 @@ class PDFOutlineEditor:
         # 保存
         tk.Button(frame, text="保存到PDF", command=self.save_pdf).pack(pady=5)
         frame.pack(fill=tk.BOTH, expand=1)
+
+    def export_txt(self):
+        """导出当前大纲为文本文件"""
+        if not self.entries:
+            messagebox.showwarning("提示", "大纲为空")
+            return
+        else:
+            # 使用条目生成规范文本
+            if self.edit_mode == "indent":
+                text = self.entries_to_indent()
+            else:
+                text = self.entries_to_markdown()
+        origin_file_path = pathlib.Path(self.current_file)
+        file_path = filedialog.asksaveasfilename(
+            defaultextension=".txt",
+            initialdir=origin_file_path.parent,
+            initialfile=f'大纲_{origin_file_path.stem}',
+            filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")]
+        )
+        if not file_path:
+            return
+        try:
+            with open(file_path, 'w', encoding='utf-8') as f:
+                f.write(text)
+            messagebox.showinfo("成功", f"大纲已导出到：{file_path}")
+        except Exception as e:
+            messagebox.showerror("错误", f"导出失败：{str(e)}")
+
+    def import_txt(self):
+        """从文本文件导入大纲，自动识别格式或按当前模式解析"""
+        file_path = filedialog.askopenfilename(
+            filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")]
+        )
+        if not file_path:
+            return
+        try:
+            with open(file_path, 'r', encoding='utf-8') as f:
+                raw = f.read()
+        except Exception as e:
+            messagebox.showerror("错误", f"读取文件失败：{str(e)}")
+            return
+
+        if not raw.strip():
+            messagebox.showwarning("提示", "文件内容为空")
+            return
+
+        # 自动判断格式：第一非空行以 # 开头则按 Markdown，否则按缩进版尝试
+        first_line = next((l for l in raw.splitlines() if l.strip()), "").strip()
+        is_md = first_line.startswith("#")
+
+        # 按检测到的模式解析
+        if is_md:
+            entries = self.parse_markdown_text(raw, suppress_warning=False)
+            if not entries:
+                # 如果 Markdown 解析完全失败，尝试缩进版
+                entries = self.parse_indent_text(raw, suppress_warning=True)
+                if entries:
+                    if not messagebox.askyesno("格式不确定", "文件看起来不是标准 Markdown，但可解析为缩进版，是否导入？"):
+                        return
+                else:
+                    messagebox.showerror("错误", "无法解析文件内容，请检查格式")
+                    return
+        else:
+            entries = self.parse_indent_text(raw, suppress_warning=False)
+            if not entries:
+                entries = self.parse_markdown_text(raw, suppress_warning=True)
+                if entries:
+                    if not messagebox.askyesno("格式不确定", "文件看起来不是标准缩进版，但可解析为 Markdown，是否导入？"):
+                        return
+                else:
+                    messagebox.showerror("错误", "无法解析文件内容，请检查格式")
+                    return
+
+        # 导入成功，替换当前条目并刷新显示
+        self.entries = entries
+        self.refresh_display()
+        messagebox.showinfo("成功", f"已导入 {len(entries)} 条大纲条目")
+
+    def is_indent_format(self, md_lines):
+        """检查文本是否为缩进版格式（所有非空行都能解析为带括号页码的条目）"""
+        if not md_lines:
+            return None
+        entries = self.parse_indent_text(raw_lines=md_lines)
+        if len(entries) > 0:
+            return entries
+        return None
 
     def is_excel_format(self, text):
         """检查文本是否为 Excel 粘贴格式（每行包含一个制表符，右侧为纯数字或带括号的数字）"""
@@ -333,7 +533,8 @@ class PDFOutlineEditor:
             clip_text = self.root.clipboard_get()
         except tk.TclError:
             clip_text = ""
-        
+
+        # Excel 格式
         if clip_text and self.is_excel_format(clip_text): # 整段是
             # 转换为当前编辑器格式
             converted = self.convert_excel_to_editor_format(clip_text)
@@ -341,33 +542,61 @@ class PDFOutlineEditor:
             if self.text_editor.tag_ranges("sel"):
                 self.text_editor.delete(tk.SEL_FIRST, tk.SEL_LAST)
             self.text_editor.insert(tk.INSERT, converted)
+            self.apply_bold_tags() #刷新bold
+            self.parse_display()
             return "break"  # 阻止默认粘贴
         
-        # 防错：缩进模式下检测 Markdown 格式（非空行以 # 开头）
+        # markdown版 单独判断
+        is_markdown = True
+        markdown_lines = []
+        raw_lines = [] #no stripe
+        for l in clip_text.splitlines():
+            l_s = l.strip()
+            if l_s:
+                markdown_lines.append(l_s)
+                raw_lines.append(l)
+                if is_markdown:
+                    is_markdown = l_s.startswith('#')
+
+        # 防错：缩进模式 → 检测 Markdown（非空行以 # 开头）
         if self.edit_mode == "indent":
-            lines = [l for l in clip_text.splitlines() if l.strip()]  # 非空行
-            if lines and all(l.strip().startswith('#') for l in lines):
+            if markdown_lines and is_markdown:
                 ask = messagebox.askokcancel("粘贴格式确认", 
                     "检测到粘贴内容为 Markdown 格式，是否转换为缩进版？")
                 if ask:
-                    entries = self.parse_markdown_text(clip_text)
+                    entries = self.parse_markdown_text(md_lines=markdown_lines)
                     if entries:
                         # 转换为缩进版文本再插入
                         indent_text = self.entries_to_text(entries, mode="indent")
                         if self.text_editor.tag_ranges("sel"):
                             self.text_editor.delete(tk.SEL_FIRST, tk.SEL_LAST)
                         self.text_editor.insert(tk.INSERT, indent_text)
+                        self.apply_bold_tags()   
                         return "break"
                     else:
                         messagebox.showwarning("转换失败", "无法解析 Markdown 内容")
                         return "break"    
+                    
+        # 防错：Markdown 模式 → 检测缩进 (原理同上)
+        if self.edit_mode == "markdown" and (not is_markdown):
+            if messagebox.askokcancel(
+                "粘贴格式确认",
+                "检测到粘贴内容可能为缩进版格式，是否转换为 Markdown 版？"
+            ):
+                indent_entries = self.is_indent_format(raw_lines)
+                if not indent_entries:
+                    return None
+                markdown_text = self.entries_to_text(indent_entries, mode="markdown")
+                if self.text_editor.tag_ranges("sel"):
+                    self.text_editor.delete(tk.SEL_FIRST, tk.SEL_LAST)
+                self.text_editor.insert(tk.INSERT, markdown_text)
+                self.apply_bold_tags()   
+                return "break"
 
-        # 默认行为
         return None
 
     def copy_as_excel(self):
         """复制当前选中行（无选择则全部）为 Excel 格式（缩进空格 + 标题\t页码）"""
-        self.parse_display()  # 确保条目最新
         try:
             sel_start = self.text_editor.index(tk.SEL_FIRST)
             sel_end = self.text_editor.index(tk.SEL_LAST)
@@ -375,16 +604,36 @@ class PDFOutlineEditor:
             end_line = int(sel_end.split('.')[0])
             selected = True
         except tk.TclError:
-            # 无选中
+            # 无选中：使用全部行（第1行到倒数第二行，因为最后一行是自动换行的空行）
             start_line = 1
             end_line = int(self.text_editor.index('end-1c').split('.')[0])
             selected = False
 
-        sel_entries = self.entries[start_line - 1 : end_line]  # 切片对应条目
         lines = []
-        for entry in sel_entries:
-            indent = '  ' * (entry.level - 1)
-            lines.append(f"{indent}{entry.title}\t{entry.page}")
+        for line_num in range(start_line, end_line + 1):
+            line_text = self.text_editor.get(f"{line_num}.0", f"{line_num}.end")
+            # 跳过空行
+            if not line_text.strip():
+                continue
+
+            if self.edit_mode == "indent":
+                title, page = self.parse_indent_line(line_text)
+                # 如果解析失败则跳过该行
+                if title is None:
+                    continue
+                level = (len(line_text) - len(line_text.lstrip(' '))) // 2 + 1
+            else:  # markdown
+                title, page, level = self.parse_markdown_line(line_text)
+                if title is None:
+                    continue
+
+            indent = '  ' * (level - 1)
+            lines.append(f"{indent}{title}\t{page}")
+
+        if not lines:
+            messagebox.showinfo("提示", "所选区域无有效条目")
+            return
+
         excel_text = '\n'.join(lines)
         self.root.clipboard_clear()
         self.root.clipboard_append(excel_text)
@@ -397,12 +646,15 @@ class PDFOutlineEditor:
         finally:
             self.text_editor_menu.grab_release()
 
-    def create_tool_button(self, parent, icon_key, text, command):
+    def create_tool_button(self, parent, icon_key, text, command, tooltip_text=None):
         if self.use_icons:
             btn = tk.Button(parent, image=self.icons[icon_key], command=command)
         else:
             btn = tk.Button(parent, text=text, command=command)
         btn.pack(side=tk.LEFT, padx=2, pady=2)
+        if tooltip_text:
+            Tooltip(btn, tooltip_text)
+        return btn   # 返回以便后续使用
 
     def setup_dnd(self):
         if DND_AVAILABLE:
@@ -462,14 +714,14 @@ class PDFOutlineEditor:
             messagebox.showerror("错误", f"无法读取PDF:\n{str(e)}")
 
     def save_pdf(self):
-        # 确保最新编辑内容
-        self.parse_display()
         if not self.current_file:
             messagebox.showwarning("提示", "请先选择PDF文件")
             return
-        if not self.entries:
+        if (not self.entries) or self.is_placeholder:
             messagebox.showwarning("提示", "大纲为空")
             return
+        # 确保最新编辑内容
+        self.parse_display()
         if not self.offset_mgr.apply_offset(self.entries):
             return
         if not self.validate_hierarchy():
@@ -492,21 +744,28 @@ class PDFOutlineEditor:
             toc.append([1, title, page]) 
 
         file_path = pathlib.Path(self.current_file)
-        save_path = filedialog.asksaveasfilename(
-            defaultextension=".pdf",
-            initialdir=file_path.parent,
-            initialfile=file_path.name,
-            filetypes=[("PDF文件", "*.pdf")]
-        )
-        if not save_path:
-            return
+        save_path = None
+        while True:
+            save_path = filedialog.asksaveasfilename(
+                defaultextension=".pdf",
+                initialdir=file_path.parent,
+                initialfile=file_path.name,
+                filetypes=[("PDF文件", "*.pdf")]
+            )
+            if not save_path:  # 用户取消
+                return
+            # 检查是否与原文件相同（比较绝对路径）
+            if os.path.abspath(save_path) == os.path.abspath(self.current_file):
+                messagebox.showwarning("禁止覆盖", "不能直接覆盖原文件，请另存为新文件。")
+                continue  # 重新弹出保存对话框
+            break  # 选择不同路径，继续保存
+
         try:
             with fitz.open(self.current_file) as doc:
-                doc.set_toc(toc,collapse=DEFAULT_COLLAPSE) #
-                # 打开时显示大纲面板
-                doc.set_pagemode(SET_PAEG_MODE)  
+                doc.set_toc(toc, collapse=DEFAULT_COLLAPSE)
+                doc.set_pagemode(SET_PAEG_MODE)
                 doc.save(save_path)
-            messagebox.showinfo("成功", "文件保存成功")
+            messagebox.showinfo("成功", f"文件已保存至：{save_path}")
         except Exception as e:
             messagebox.showerror("错误", f"保存失败:\n{str(e)}")
 
@@ -532,16 +791,24 @@ class PDFOutlineEditor:
         return True
 
     def refresh_display(self):
+        if not self.entries:
+            self.placeholder_text = self.get_placeholder_text()
+            self.show_placeholder(force=True) #空占位符
+            return
         self.text_editor.delete(1.0, tk.END)
         if self.edit_mode == "indent":
             text = self.entries_to_indent()
         else:
             text = self.entries_to_markdown()
         self.text_editor.insert(1.0, text)
-        # 对一级标题加粗
         self.apply_bold_tags()
+        self.is_placeholder = False
+        self.text_editor.config(foreground="black")
+        self.text_editor.tag_remove("placeholder", "1.0", tk.END)
 
     def parse_display(self):
+        if self.is_placeholder:
+            return
         raw = self.text_editor.get(1.0, tk.END)
         if self.edit_mode == "indent":
             self.entries = self.parse_indent_text(raw)
@@ -574,17 +841,17 @@ class PDFOutlineEditor:
                 lines.append(f"{prefix} {e.title} {e.page}")
         return "\n".join(lines)
 
-
-    def parse_indent_text(self, text):
+    def parse_indent_text(self,raw_text=None,*, raw_lines=None, suppress_warning=False):
         entries = []
-        for line in text.splitlines():
-            line = line.rstrip()
-            if not line:
+        potential_lines = []       # (行号, 原始行)
+        matched_indices = set()    # 成功解析的行号
+        lines = raw_lines or raw_text.splitlines()
+
+        for idx, line in enumerate(lines, start=1):
+            if not line.strip():
                 continue
-            match = re.match(r'^(\s*)\S', line)
-            if not match:
-                continue
-            spaces = len(match.group(1))
+            potential_lines.append((idx, line))
+            spaces = len(line) - len(line.lstrip(' '))
             level = spaces // 2 + 1
             content = line.lstrip()
             m = re.match(r'^(.+)\s+\((\d+)\)$', content)
@@ -593,11 +860,22 @@ class PDFOutlineEditor:
             if m:
                 title, page = m.group(1).strip(), int(m.group(2))
                 entries.append(OutlineEntry(level, title, page))
+                matched_indices.add(idx)
+
+        if not suppress_warning and len(potential_lines) != len(entries):
+            missing = [idx for idx, _ in potential_lines if idx not in matched_indices]
+            msg = f"警告：漏解析了 {len(missing)} 行（共 {len(potential_lines)} 个非空行）\n\n"
+            for idx in missing[:3]:
+                line_content = next(line for i, line in potential_lines if i == idx)
+                msg += f"行 {idx}: {line_content}\n"
+            if len(missing) > 3:
+                msg += f"... 等共 {len(missing)} 行"
+            messagebox.showwarning("解析警告", msg)
         return entries
 
-    def parse_markdown_text(self, text):
+    def parse_markdown_text(self, text=None, /,md_lines=None,suppress_warning=False):
         entries = []
-        lines = text.splitlines()
+        lines = md_lines or text.splitlines()
 
         # 记录所有潜在标题行（以 # 开头）及其行号，同时记录匹配成功的行号
         potential_lines = []      # (行号, 去除首尾空格的原始行)
@@ -618,24 +896,12 @@ class PDFOutlineEditor:
                 matched_indices.add(idx)
 
         # 核对漏解析
-        if len(potential_lines) != len(entries):
+        if not suppress_warning and len(potential_lines) != len(entries):
             missing = [idx for idx, _ in potential_lines if idx not in matched_indices]
-            missing_count = len(missing)
-
-            # 构造警告信息
-            msg = f"警告：漏解析了 {missing_count} 行（共 {len(potential_lines)} 个 # 标题行）\n\n"
+            msg = f"警告：漏解析了 {len(missing)} 行（共 {len(potential_lines)} 个 # 标题行）\n\n"
             for idx in missing:
                 line_content = next(line for i, line in potential_lines if i == idx)
-                # 尝试提取标题（去掉 # 和页码）
-                title_part = None
-                m2 = re.match(r'^(#+)\s+(.+)$', line_content)
-                if m2:
-                    title_part = m2.group(2).strip()
-                if title_part:
-                    msg += f"行 {idx}: {line_content}  (标题: {title_part})\n"
-                else:
-                    msg += f"行 {idx}: {line_content}\n"
-
+                msg += f"行 {idx}: {line_content}\n"
             messagebox.showwarning("解析警告", msg)
 
         return entries
@@ -652,14 +918,92 @@ class PDFOutlineEditor:
                 if line_text.startswith("# ") and not line_text.startswith("##"):
                     self.text_editor.tag_add("bold", f"{line_num}.0", f"{line_num}.end")
 
+    def get_nonempty_lines(self, text):
+        """返回所有非空行的 (行号, 行内容) 列表，行号从1开始"""
+        lines = []
+        for idx, line in enumerate(text.splitlines(), start=1):
+            if line.strip():
+                lines.append((idx, line))
+        return lines
+
+    def find_unparsed_lines(self, text, mode):
+        """检查文本中哪些行在指定模式下无法解析，返回 (行号, 内容) 列表"""
+        missing = []
+        for line_num, line in self.get_nonempty_lines(text):
+            if mode == "indent":
+                # 检查是否匹配缩进格式（允许带括号或不带括号的页码）
+                match_indent = re.match(r'^(\s*)\S', line)
+                if not match_indent:
+                    missing.append((line_num, line))
+                    continue
+                content = line.lstrip()
+                m = re.match(r'^(.+)\s+\((\d+)\)$', content)
+                if not m:
+                    m = re.match(r'^(.+)\s+(\d+)$', content)
+                if not m:
+                    missing.append((line_num, line))
+            else:  # markdown
+                line_stripped = line.strip()
+                if not line_stripped.startswith('#'):
+                    missing.append((line_num, line))
+                    continue
+                m = re.match(r'^(#+)\s+(.+)\s+(\d+)$', line_stripped)
+                if not m:
+                    missing.append((line_num, line))
+        return missing
+    
     def toggle_mode(self):
-        self.parse_display()
+
+        if self.is_placeholder:
+            # 仅更新占位符文本，不改变编辑状态
+            self.edit_mode = "markdown" if self.edit_mode == "indent" else "indent"
+            self.mode_btn.config(text="缩进版" if self.edit_mode == "markdown" else "Markdown版")
+            old_placeholder = self.placeholder_text
+            self.placeholder_text = self.get_placeholder_text()
+            # 如果当前内容等于旧占位符，直接替换为新占位符
+            current = self.text_editor.get("1.0", "end-1c")
+            if current.strip() == old_placeholder.strip():
+                self.text_editor.delete("1.0", "end")
+                self.text_editor.insert("1.0", self.placeholder_text)
+                self.text_editor.tag_add("placeholder", "1.0", "end")
+                # 焦点不变，若原来有光标则留在新文本末尾，用户点击即可清除
+            else:
+                # 内容为空时也显示新占位符
+                if not current.strip():
+                    self.show_placeholder()
+            # 若编辑器仍有焦点，立即移走
+            if self.text_editor.focus_get() == self.text_editor:
+                self.mode_btn.focus_set()   # 焦点移到切换按钮，光标消失
+            return
+        
+        raw = self.text_editor.get(1.0, tk.END)
         if self.edit_mode == "indent":
-            self.edit_mode = "markdown"
-            self.mode_btn.config(text="缩进版")
+            target_mode,target_text = "markdown","Markdown版"
         else:
-            self.edit_mode = "indent"
-            self.mode_btn.config(text="Markdown版")
+            target_mode,target_text = "indent","缩进版"
+
+        # 用目标模式解析，但不弹出内部警告（我们自行处理）
+        if self.edit_mode == "markdown":
+            new_entries = self.parse_markdown_text(raw, suppress_warning=True)
+        else:
+            new_entries = self.parse_indent_text(raw, suppress_warning=True)
+
+        # 检查未解析行
+        missing = self.find_unparsed_lines(raw, self.edit_mode)
+        if missing:
+            msg = f"切换到「{target_text}」模式时，有 {len(missing)} 行无法解析，将丢失这些行。\n\n"
+            for line_num, line_content in missing[:3]:
+                msg += f"行 {line_num}: {line_content}\n"
+            if len(missing) > 3:
+                msg += f"... 等共 {len(missing)} 行"
+            msg += "\n\n是否继续？"
+            if not messagebox.askokcancel("解析警告", msg):
+                return  # 取消切换
+
+        # 执行切换
+        self.edit_mode = target_mode
+        self.mode_btn.config(text="缩进版" if target_mode == "markdown" else "Markdown版")
+        self.entries = new_entries
         self.refresh_display()
 
     def add_entry(self):
@@ -691,6 +1035,7 @@ class PDFOutlineEditor:
         # 在当前行下方插入
         self.text_editor.insert(f"{line_num}.end", f"\n{new_line}")
         self.parse_display()
+        self.update_placeholder_state()
 
     def delete_entry(self):
         # 删除须全选，避免误删
@@ -699,6 +1044,7 @@ class PDFOutlineEditor:
             if sel:
                 self.text_editor.delete(sel[0], sel[1])
                 self.parse_display()
+                self.update_placeholder_state()
             else:
                 messagebox.showinfo("提示", "请先点击行选择")
         except Exception:
@@ -740,6 +1086,8 @@ class PDFOutlineEditor:
         self.text_editor.tag_remove("sel", "1.0", tk.END)
         self.text_editor.tag_add("sel", f"{start_line}.0", f"{end_line}.end")
         self.parse_display()
+        self.apply_bold_tags()
+        self.update_placeholder_state()
 
     def on_click_select_line(self, event):
         index = self.text_editor.index(f"@{event.x},{event.y}")
@@ -769,6 +1117,7 @@ class PDFOutlineEditor:
                 new_line = "#" * new_level + f" {new_title} {new_page}"
             self.text_editor.replace(f"{line_num}.0", f"{line_num}.end", new_line)
             self.parse_display()
+            self.update_placeholder_state()
 
     def parse_indent_line(self, text):
         content = text.lstrip()
